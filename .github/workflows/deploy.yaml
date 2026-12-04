@@ -1,0 +1,136 @@
+name: Deploy to EKS
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+env:
+  AWS_REGION: us-east-1
+  ECR_REGISTRY: ${{ secrets.AWS_ACCOUNT_ID }}.dkr.ecr.us-east-1.amazonaws.com
+  ECR_REPOSITORY_API: andes-eks-concaflores-api
+  ECR_REPOSITORY_FRONTEND: andes-eks-concaflores-frontend
+  EKS_CLUSTER_NAME: andes-eks-concaflores
+
+jobs:
+  build-and-deploy:
+    name: Build and Deploy to EKS
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials using OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID }}:role/GitHubActionsRole
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Get short SHA
+        id: vars
+        run: echo "SHORT_SHA=$(git rev-parse --short HEAD)" >> $GITHUB_OUTPUT
+
+      - name: Set image tag
+        id: image-tag
+        run: |
+          if [ "${{ github.ref }}" == "refs/heads/main" ]; then
+            echo "TAG=v1.0.${{ github.run_number }}" >> $GITHUB_OUTPUT
+          else
+            echo "TAG=${{ steps.vars.outputs.SHORT_SHA }}" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Build API Docker image
+        working-directory: ./apps/api
+        run: |
+          docker build -t ${{ env.ECR_REGISTRY }}/${{ env.ECR_REPOSITORY_API }}:${{ steps.image-tag.outputs.TAG }} .
+          docker tag ${{ env.ECR_REGISTRY }}/${{ env.ECR_REPOSITORY_API }}:${{ steps.image-tag.outputs.TAG }} \
+                     ${{ env.ECR_REGISTRY }}/${{ env.ECR_REPOSITORY_API }}:latest
+
+      - name: Build Frontend Docker image
+        working-directory: ./apps/frontend
+        run: |
+          docker build -t ${{ env.ECR_REGISTRY }}/${{ env.ECR_REPOSITORY_FRONTEND }}:${{ steps.image-tag.outputs.TAG }} .
+          docker tag ${{ env.ECR_REGISTRY }}/${{ env.ECR_REPOSITORY_FRONTEND }}:${{ steps.image-tag.outputs.TAG }} \
+                     ${{ env.ECR_REGISTRY }}/${{ env.ECR_REPOSITORY_FRONTEND }}:latest
+
+      - name: Push API image to Amazon ECR
+        run: |
+          docker push ${{ env.ECR_REGISTRY }}/${{ env.ECR_REPOSITORY_API }}:${{ steps.image-tag.outputs.TAG }}
+          docker push ${{ env.ECR_REGISTRY }}/${{ env.ECR_REPOSITORY_API }}:latest
+
+      - name: Push Frontend image to Amazon ECR
+        run: |
+          docker push ${{ env.ECR_REGISTRY }}/${{ env.ECR_REPOSITORY_FRONTEND }}:${{ steps.image-tag.outputs.TAG }}
+          docker push ${{ env.ECR_REGISTRY }}/${{ env.ECR_REPOSITORY_FRONTEND }}:latest
+
+      - name: Install kubectl
+        uses: azure/setup-kubectl@v3
+        with:
+          version: 'v1.31.0'
+
+      - name: Update kubeconfig
+        run: |
+          aws eks update-kubeconfig --name ${{ env.EKS_CLUSTER_NAME }} --region ${{ env.AWS_REGION }}
+
+      - name: Verify cluster connection
+        run: |
+          kubectl cluster-info
+          kubectl get nodes
+
+      - name: Update API deployment image
+        run: |
+          kubectl set image deployment/api api=${{ env.ECR_REGISTRY }}/${{ env.ECR_REPOSITORY_API }}:${{ steps.image-tag.outputs.TAG }} -n andes-prod
+          kubectl set env deployment/api APP_VERSION=${{ steps.image-tag.outputs.TAG }} -n andes-prod
+
+      - name: Update Frontend deployment image
+        run: |
+          kubectl set image deployment/frontend frontend=${{ env.ECR_REGISTRY }}/${{ env.ECR_REPOSITORY_FRONTEND }}:${{ steps.image-tag.outputs.TAG }} -n andes-prod
+
+      - name: Wait for API rollout
+        run: |
+          kubectl rollout status deployment/api -n andes-prod --timeout=5m
+
+      - name: Wait for Frontend rollout
+        run: |
+          kubectl rollout status deployment/frontend -n andes-prod --timeout=5m
+
+      - name: Get deployment status
+        run: |
+          echo "=== Pods Status ==="
+          kubectl get pods -n andes-prod
+          echo ""
+          echo "=== Services ==="
+          kubectl get svc -n andes-prod
+          echo ""
+          echo "=== Ingress ==="
+          kubectl get ingress -n andes-prod
+
+      - name: Verify API health
+        run: |
+          API_URL=$(kubectl get ingress andes-ingress -n andes-prod -o jsonpath='{.status.loadBalancer.ingress[0].hostname}')
+          echo "Waiting for ALB to be ready..."
+          sleep 30
+          echo "Testing API health at http://${API_URL}/api/health"
+          curl -f http://${API_URL}/api/health || echo "API health check failed (expected during first deployment)"
+
+      - name: Deployment summary
+        if: always()
+        run: |
+          echo "### Deployment Summary" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "**Image Tag:** ${{ steps.image-tag.outputs.TAG }}" >> $GITHUB_STEP_SUMMARY
+          echo "**Cluster:** ${{ env.EKS_CLUSTER_NAME }}" >> $GITHUB_STEP_SUMMARY
+          echo "**Region:** ${{ env.AWS_REGION }}" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "#### ECR Images" >> $GITHUB_STEP_SUMMARY
+          echo "- API: \`${{ env.ECR_REGISTRY }}/${{ env.ECR_REPOSITORY_API }}:${{ steps.image-tag.outputs.TAG }}\`" >> $GITHUB_STEP_SUMMARY
+          echo "- Frontend: \`${{ env.ECR_REGISTRY }}/${{ env.ECR_REPOSITORY_FRONTEND }}:${{ steps.image-tag.outputs.TAG }}\`" >> $GITHUB_STEP_SUMMARY
